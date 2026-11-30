@@ -43,7 +43,11 @@ def main():
     parser.add_argument("--users", type=int, default=4, help="images sent at the same time")
     args = parser.parse_args()
 
-    requests.get(f"{args.url}/readyz", timeout=10).raise_for_status()      # is the API up?
+    try:
+        requests.get(f"{args.url}/readyz", timeout=10).raise_for_status()  # is the API up?
+    except requests.exceptions.ConnectionError:
+        raise SystemExit(f"cannot reach the API at {args.url}: is the port-forward running? "
+                         "(kubectl port-forward svc/upload 3002:3001, step 8.2)")
     images = find_images(args.paths)
     print(f"{len(images)} images -> {args.url}/process, {args.users} users in parallel\n")
     print(f"{'IMAGE':<26} {'STATUS':<7} {'CATEGORY':<28} {'CONF.':<7} SECONDS")

@@ -4,7 +4,7 @@
 
 A scanning electron microscope (SEM) saves each image as a TIFF file. Hidden inside every file are **hundreds of instrument parameters**: working distance, beam current, pixel size, detector, and more. Nobody reads them by hand, so they are easily lost for search and reuse.
 
-In this exercise you run a small **automated pipeline** that turns each SEM image into **findable, enriched metadata**: it reads the hidden parameters, asks an AI model what the image shows, writes everything into a JSON file and a figure, and stores the essentials in a database that you can query. The whole pipeline runs in **containers**, first with **Docker Compose** on your laptop, then on **Kubernetes**, where at the end it also accepts new images sent by its users through a **REST API**.
+In this exercise you run a small **automated pipeline** that turns each SEM image into **findable, enriched metadata**: it reads the hidden parameters, asks an AI model what the image shows, writes everything into a JSON file and a figure, and stores the essentials in a database that you can query. The whole pipeline runs in **containers**, first with **Docker Compose** on your laptop, then on **Kubernetes**, where at the end it also accepts new images from its users through a **REST API**: one image at a time with `curl`, or many users at once with a small Python script (`push_images.py`).
 
 ---
 
@@ -105,6 +105,7 @@ metadata_pipeline_k8s_exercise/
 ├── compose.yaml            the containers on one computer (Docker Compose)
 ├── k8s.yaml                the same on Kubernetes
 ├── k8s-api.yaml            step 8: the pipeline's REST API on Kubernetes
+├── k8s-adminer.yaml        step 8.7: Adminer inside the cluster
 ├── push_images.py          step 8: send TIFF images to the REST API, as several users
 ├── variables.json          the metadata keys to show and store (you can edit it)
 ├── requirements.txt        the packages of the Python environment sem-auto
@@ -128,11 +129,19 @@ metadata_pipeline_k8s_exercise/
 ```
 
 All commands run from `metadata_pipeline_k8s_exercise`.
+
 ---
 
 ## Step 0: set up
 
-The first build downloads about 1.5 GB (Python, torch, the AI model).
+The first build downloads about 1.5 GB (Python, torch, the AI model). The exercise works on **Linux** and on **macOS** (Apple silicon or Intel).
+
+**On a Mac:**
+
+- Install **Docker Desktop**, start it, and in **Settings → Resources** give it at least **8 GB of memory** and 30 GB of disk: the classifier, the kind cluster and its copy of the images all live inside Docker Desktop.
+- Docker builds the images for your processor (`arm64` on Apple silicon); nothing in the code changes. The commands in this guide detect it by themselves where it matters.
+- Your shell is **zsh**: where a step says `~/.bashrc`, use `~/.zshrc`.
+- The few commands that differ are marked `# on a Mac`.
 
 ### 0.1 Get the code, and a Python environment: sem-auto
 
@@ -143,7 +152,7 @@ $ git clone https://github.com/asaleh33/metadata_pipeline_k8s_exercise.git
 Cloning into 'metadata_pipeline_k8s_exercise'...
 ...
 $ cd metadata_pipeline_k8s_exercise
-$ python3.12 -m venv ~/venvs/sem-auto --prompt sem-auto
+$ python3 -m venv ~/venvs/sem-auto --prompt sem-auto
 $ source ~/venvs/sem-auto/bin/activate
 $ python -m pip install --upgrade pip
 Successfully installed pip-2x.x
@@ -196,9 +205,11 @@ Only these two images contain our code. PostgreSQL and Adminer use official imag
 Skip what you already have (`kind version`, `kubectl version --client`). **kind** creates and deletes the cluster; **kubectl** talks to it. Both are single programs: download, make executable, done. Their versions are fixed on purpose: kind v0.29.0 creates a Kubernetes v1.33.1 cluster, and kubectl v1.33.1 matches it (kubectl supports a cluster at most one minor version away). kind and minikube can live side by side.
 
 ```console
+$ OS=$(uname -s | tr A-Z a-z)                                       # linux, or darwin on a Mac
+$ ARCH=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')       # amd64, or arm64 on Apple silicon
 $ mkdir -p ~/.local/bin
-$ curl -Lo ~/.local/bin/kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
-$ curl -Lo ~/.local/bin/kubectl https://dl.k8s.io/release/v1.33.1/bin/linux/amd64/kubectl
+$ curl -Lo ~/.local/bin/kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-$OS-$ARCH
+$ curl -Lo ~/.local/bin/kubectl https://dl.k8s.io/release/v1.33.1/bin/$OS/$ARCH/kubectl
 $ chmod +x ~/.local/bin/kind ~/.local/bin/kubectl
 $ kind version
 kind v0.29.0 go1.24.2 linux/amd64
@@ -208,16 +219,18 @@ Client Version: v1.33.1
 Kustomize Version: v5.6.0
 ```
 
+`OS` and `ARCH` pick the right program for your computer: on a Mac with Apple silicon, `kind version` ends with `darwin/arm64`.
+
 If `kind version` answers `command not found`, the folder `~/.local/bin` is not in your `PATH` yet (often the case with zsh, or when the folder was just created). Add it, for this terminal and for the next ones:
 
 ```console
 $ export PATH="$HOME/.local/bin:$PATH"
-$ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc        # with zsh: ~/.zshrc
+$ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.$(basename $SHELL)rc     # ~/.bashrc or ~/.zshrc, for your shell
 $ which kind
 /home/<you>/.local/bin/kind
 ```
 
-If you also use **minikube**, stop it during the exercise to save memory (`minikube stop`; `minikube start` brings it back later).
+The second line writes the setting into your shell's startup file (`~/.bashrc` for bash, `~/.zshrc` for zsh, the default on a Mac), so every new terminal finds `kind` and `kubectl`. If you also use **minikube**, stop it during the exercise to save memory (`minikube stop`; `minikube start` brings it back later).
 
 ---
 
@@ -345,6 +358,7 @@ $ tail -8 output/12_50_vero_09_enriched.json
 
 $ xdg-open output/12_50_vero_09.png        # opens the figure in your image viewer
 $ eog output/12_50_vero_09.png             # or: GNOME's image viewer (Eye of GNOME), on Ubuntu
+$ open output/12_50_vero_09.png            # on a Mac
 ```
 
 The figure opens: the SEM image above, the table of the chosen keys below.
@@ -374,7 +388,7 @@ SEMVisualizer('output/12_50_vero_09_cleaned.json', 'imgs/1/12_50_vero_09.tif', o
   AP_PIXEL_SIZE          25.09        nm
   DP_DETECTOR_TYPE       InLens
 
-$ eog output/redo/12_50_vero_09.png
+$ eog output/redo/12_50_vero_09.png        # on a Mac: open output/redo/12_50_vero_09.png
 ```
 
 With 130,000 images, this is the difference between redrawing figures in minutes and running the AI model again on every image.
@@ -584,6 +598,7 @@ sem-#   FROM images WHERE status = 'OK' ORDER BY mag DESC;
  protesi_anca1_08  | 21.59 | K X  | Nanowires
  12_50_vero_09     | 14.63 | K X  | Patterned_surface
 (3 rows)
+sem=# \q 
 ```
 
 **Run the pipeline twice** (`docker compose run --rm pipeline`): the tables still hold 4 images, not 8. Each image's rows are **replaced**, not added: running again gives the same result.
@@ -613,7 +628,7 @@ From a table to its file on disk:
 $ docker compose exec db psql -U sem -d sem -c "SELECT pg_relation_filepath('images');"
  pg_relation_filepath
 ----------------------
- base/16384/16388
+ base/16384/16385
 (1 row)
 
 $ docker compose exec db psql -U sem -d sem -c "SELECT oid, datname FROM pg_database WHERE datname = 'sem';"
@@ -625,16 +640,28 @@ $ docker compose exec db psql -U sem -d sem -c "SELECT oid, datname FROM pg_data
 $ docker volume inspect sem-pipeline_pgdata --format '{{.Mountpoint}}'
 /var/lib/docker/volumes/sem-pipeline_pgdata/_data
 
-$ sudo ls -l /var/lib/docker/volumes/sem-pipeline_pgdata/_data/base/16384/16388
--rw------- 1 70 70 8192 ... 16388
-$ docker compose exec db ls -l /var/lib/postgresql/data/base/16384/16388
--rw-------    1 postgres postgres      8192 ... /var/lib/postgresql/data/base/16384/16388
+$ sudo ls -l /var/lib/docker/volumes/sem-pipeline_pgdata/_data/base/16384/16385
+-rw------- 1 70 70 8192 ... 16385
+$ docker compose exec db ls -l /var/lib/postgresql/data/base/16384/16385
+-rw-------    1 postgres postgres      8192 ... /var/lib/postgresql/data/base/16384/16385
+
+$ sudo strings /var/lib/docker/volumes/sem-pipeline_pgdata/_data/base/16384/16385 | head
+12_50_vero_09
+/data/imgs/1/12_50_vero_09.tif
+Patterned_surface
 ```
 
-- `base/` holds the tables: `16384` is the folder of the database `sem` (its `oid`), `16388` the file of the table `images` (your numbers may differ).
+- `base/` holds the tables: `16384` is the folder of the database `sem` (its `oid`), `16385` the file of the table `images`. Your numbers may differ: use the ones your first command prints.
 - The last two commands show **one file, seen from two places**: your disk, and the container, through the mount. That's why the data survives `docker compose down`, and goes only with `down -v`.
-- The file is **binary**, in 8 kB pages that only the server reads (`sudo strings` on it shows fragments such as your image names). Never edit or delete these files by hand: always go through the server, with `psql`, Adminer or `ask.py`.
+- The file is **binary**: its bytes are numbers and pointers for the server, in 8 kB pages, not characters for people, so `cat` or `less` warn you that it is a binary file. `sudo strings <file>` shows the few readable pieces, such as your image names. Never edit or delete these files by hand: always go through the server, with `psql`, Adminer or `ask.py`.
 - For a readable copy of the whole database, as SQL text: `docker compose exec db pg_dump -U sem -d sem | less`.
+
+**On a Mac**, Docker runs inside a small Linux virtual machine, so `/var/lib/docker/volumes/...` exists in that machine, not on your Mac, and `sudo ls` finds nothing. Look into the volume through a throw-away container instead:
+
+```console
+$ docker run --rm -v sem-pipeline_pgdata:/pgdata alpine ls -l /pgdata/base/16384/16385
+-rw-------    1 70       70            8192 ... /pgdata/base/16384/16385
+```
 
 ---
 
@@ -680,7 +707,7 @@ Image: "sem-classifier:1.0" with ID "sha256:..." not yet present on node "sem-co
 Image: "sem-pipeline:1.0" with ID "sha256:..." not yet present on node "sem-control-plane", loading...
 
 $ docker pull postgres:16-alpine
-$ docker save --platform linux/amd64 postgres:16-alpine -o /tmp/postgres.tar
+$ docker save --platform "linux/$(docker version -f '{{.Server.Arch}}')" postgres:16-alpine -o /tmp/postgres.tar
 $ kind load image-archive /tmp/postgres.tar --name sem
 $ rm /tmp/postgres.tar
 
@@ -689,10 +716,6 @@ docker.io/library/postgres         16-alpine   xxxxxxxxxxxxx   ...
 docker.io/library/sem-classifier   1.0         xxxxxxxxxxxxx   ...
 docker.io/library/sem-pipeline     1.0         xxxxxxxxxxxxx   ...
 ```
-
-PostgreSQL is published for many processor types, but your laptop holds only the layers for its own. `docker save --platform linux/amd64` keeps just those, so kind can import them (a plain `kind load docker-image postgres:16-alpine` fails with `content digest ... not found` on recent Docker versions). If `docker save` answers `unknown flag: --platform` (older Docker), use `kind load docker-image postgres:16-alpine --name sem` instead. The last command lists the images now inside the cluster.
-
-kubectl talks to one cluster at a time, its *current context*: `kind create` switched it to `kind-sem`. If you also use minikube, `kubectl config current-context` tells you where you are, and `kubectl config use-context kind-sem` brings you back.
 
 **6.2 A namespace for the pipeline**
 
@@ -824,7 +847,7 @@ The JSON files and figures were written inside the Job's pod: in this short exer
 
 The same pipeline as a web service: upload one TIFF, get back its category and chosen metadata. It's a second BentoML service (`pipeline/api.py`), in the pipeline image.
 
-So far the pipeline ran **in batch**: you start it, it processes a folder, it stops. Now it runs **as a service**: always on, it processes each image as it arrives. That is the behaviour of Nastro's workers, which processed each sequencing file as soon as it appeared in the folder; here the images arrive through HTTP. Both are made of the same `process_image()`: only the way images come in changes.
+So far the pipeline ran **in batch**: you start it, it processes a folder, it stops. Now it runs **as a service**: always on, it processes each image as it arrives through HTTP. Both modes use the same `process_image()`: only the way images come in changes.
 
 ```console
 $ docker compose --profile api up -d upload
@@ -939,7 +962,7 @@ perovskite-inside-010      ERROR   -                            -       1.2
 3 OK, 1 ERROR, in 1.2 s
 ```
 
-The four requests leave at once, but the API processes **one image at a time** (a lock in `api.py` protects its single database connection), so the SECONDS grow from line to line (0.4, 0.8, 1.1, 1.2): each request waits for the ones before it. Try `--users 1` and compare. To serve more users, Kubernetes can run more copies of the API: `kubectl scale deployment upload --replicas=2`. The Service then spreads the requests over the pods; `port-forward`, a tool for testing, always talks to one pod only, so you see the effect with a real entry point (an Ingress), not here.
+The four requests leave at once, but the API processes **one image at a time** (a lock in `api.py` protects its single database connection), so the SECONDS grow from line to line (0.4, 0.8, 1.1, 1.2): each request waits for the ones before it. The lines appear in the order the answers come back, so it can change from run to run, and the times depend on your laptop. Try `--users 1` and compare. To serve more users, Kubernetes can run more copies of the API: `kubectl scale deployment upload --replicas=2`. The Service then spreads the requests over the pods; `port-forward`, a tool for testing, always talks to one pod only, so you see the effect with a real entry point (an Ingress), not here.
 
 **8.5 Ask the API what it knows**
 
@@ -1008,13 +1031,56 @@ $ kubectl exec deploy/db -- psql -U sem -d sem -c "SELECT image, status, categor
 
 The `source` column tells you that these rows came through the API, and `<you>_vero_09` is the image you sent under your own name: the same TIFF as `12_50_vero_09`, so the same values. The batch Job of step 6 and the API wrote to the same database: one pipeline, two ways in.
 
+**8.7 Browse the cluster's database (terminal 3)**
+
+Adminer of step 5 belongs to Docker Compose: it shows the Compose database. To browse the cluster's database, run Adminer inside the cluster too (`k8s-adminer.yaml`):
+
+```console
+$ docker pull adminer
+$ docker save --platform "linux/$(docker version -f '{{.Server.Arch}}')" adminer -o /tmp/adminer.tar
+$ kind load image-archive /tmp/adminer.tar --name sem
+$ rm /tmp/adminer.tar
+
+$ kubectl apply -f k8s-adminer.yaml
+deployment.apps/adminer created
+service/adminer created
+
+$ kubectl port-forward svc/adminer 8082:8080
+Forwarding from 127.0.0.1:8082 -> 8080
+Forwarding from [::1]:8082 -> 8080
+```
+
+Open http://localhost:8082 and log in as in step 5 (server `db` is already filled in). You see the images of the Job and the ones you sent through the API, `<you>_vero_09` included.
+
+### The complete picture
+
+Everything now runs twice, in two separate worlds, each with its own database:
+
+| | Docker Compose (steps 1–5, 7) | Kubernetes (steps 6, 8) |
+|---|---|---|
+| Database | `db` container, port 5433 on your laptop | `db` pod, inside the cluster only |
+| Its data | the Docker volume `sem-pipeline_pgdata` | inside the pod: lost if the pod is replaced |
+| Adminer | http://localhost:8081 | http://localhost:8082 (port-forward, terminal 3) |
+| Pipeline API (BentoML) | http://localhost:3001 | http://localhost:3002 (port-forward, terminal 2) |
+| Classifier (BentoML) | http://localhost:3000 | inside the cluster only |
+| Ask from your laptop | `python pipeline/ask.py ...` | `POST /ask` on 3002, or `kubectl run query ...` |
+
+Both log in with server `db`: in each world, `db` is the name of *its own* database. Where your images go depends on the address you send them to:
+
+```console
+$ python push_images.py imgs --users 4                                # default: 3002, the cluster's database
+$ python push_images.py imgs --users 4 --url http://localhost:3001    # the Compose database (step 7 running)
+```
+
+**After a restart of your laptop**, the cluster comes back by itself (its pods restart, with Docker Desktop running on a Mac), but the port-forwards don't: start them again in terminals 2 and 3. The Compose side stays stopped until `docker compose up -d` (and `docker compose --profile api up -d upload` for port 3001).
+
 **This is the end state of the exercise:** the database, the classifier and the pipeline's API run as pods on Kubernetes, kept alive and restarted when needed; new images from any user enter through one HTTP request; and everything is queryable in the database.
 
 ---
 
 ## Step 9: stop
 
-Stop the port-forward with Ctrl+C in terminal 2, then remove the Kubernetes cluster, with all its pods:
+Stop the port-forwards with Ctrl+C in terminals 2 and 3, then remove the Kubernetes cluster, with all its pods:
 
 ```console
 $ kind delete cluster --name sem
@@ -1040,7 +1106,7 @@ $ docker compose --profile batch --profile api down -v     # or: also delete the
 `docker compose ps` should now list no containers. The images `sem-classifier:1.0` and `sem-pipeline:1.0` stay on your laptop, so nothing needs to be built again:
 
 - **Docker Compose** (steps 1–5): `docker compose up -d` starts the services again in seconds.
-- **Kubernetes** (steps 6 and 8): the cluster is gone, so repeat steps 6.1 to 6.3 (cluster and images, namespace, Secret) and apply `k8s.yaml` and `k8s-api.yaml` again.
+- **Kubernetes** (steps 6 and 8): the cluster is gone, so repeat steps 6.1 to 6.3 (cluster and images, namespace, Secret) and apply `k8s.yaml`, `k8s-api.yaml` and `k8s-adminer.yaml` again.
 
 **When you have finished the exercise**, you can free the disk space used by its images (about 4 GB):
 
@@ -1060,15 +1126,18 @@ Keep them if you plan to come back: rebuilding takes 10–15 minutes (step 0.2).
 | `waiting for the classifier ...` forever | the classifier isn't running: `docker compose ps` |
 | `Permission denied` writing to `output/` | create `output/` and `.env` as in step 0 |
 | `ErrImageNeverPull` in Kubernetes | the images weren't loaded: `kind load docker-image ...` (step 6.1) |
-| `required variable POSTGRES_PASSWORD is missing a value` | `.env` is missing: `cp .env.example .env` (step 0.2) |
+| `required variable POSTGRES_PASSWORD is missing a value` | `.env` is missing: create it as in step 0.2 |
 | the pipeline Job shows `Error` | `kubectl logs -l job-name=pipeline --prefix`; often the database started too late (step 6.4) |
 | `CreateContainerConfigError` in Kubernetes | the Secret is missing: `kubectl create secret generic db-credentials --from-env-file=.env` (step 6.3) |
 | `ask.py` shows other images than the cluster | on your laptop, `ask.py` asks the **Compose** database (port 5433); for the cluster use `kubectl run query ...` (step 6.5) or `POST /ask` (step 8) |
 | `kind: command not found` | add `~/.local/bin` to your `PATH` (step 0.3) |
 | `kubectl get pods` shows other pods, or none | kubectl talks to another cluster (minikube?): `kubectl config use-context kind-sem` |
-| `push_images.py`: `Connection refused` on port 3002 | the port-forward isn't running: start it again in terminal 2 (step 8.2) |
+| `push_images.py`: `cannot reach the API at http://localhost:3002` | the port-forward isn't running: start it again in terminal 2 (step 8.2) |
 | `port-forward` stops with `lost connection to pod` | the upload pod was restarted: start the port-forward again |
-| port 3000, 3001, 3002, 5433 or 8081 already in use | stop the other program, or change the left number in `compose.yaml` (`"3005:3000"`) |
+| port 3000, 3001, 3002, 5433, 8081 or 8082 already in use | stop the other program, or change the left number in `compose.yaml` (`"3005:3000"`), or in the port-forward (`8083:8080`) |
+| `content digest ... not found` during `kind load` | load that image with `docker save --platform ...` and `kind load image-archive` (step 6.1) |
+| on a Mac: a container shows `Exited (137)` or `OOMKilled`, or the cluster is very slow | give Docker Desktop more memory: **Settings → Resources**, at least 8 GB |
+| on a Mac: `sudo ls /var/lib/docker/...` finds nothing | Docker's files are inside its virtual machine: use `docker run --rm -v sem-pipeline_pgdata:/pgdata alpine ls ...` (step 5) |
 
 ## References
 
